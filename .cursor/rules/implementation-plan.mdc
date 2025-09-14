@@ -1,0 +1,450 @@
+---
+description: Comprehensive Implementation Plan for Sorare Scout CLI
+alwaysApply: true
+---
+
+# Sorare Scout - Comprehensive Implementation Plan
+
+## Project Overview
+**Goal**: Build a fast, reproducible CLI tool that scouts Sorare players by competition and type, returning top 3 players per position with scores, reliability breakdown (DS vs AAS), and undervaluation signals.
+
+**Core Command**: `sorare-scout --competition <champion|challenger|contender> --type <undervalued|best> [options]`
+
+---
+
+## Phase 0: Project Foundation & Setup [REQUIRED]
+
+### 0.1 Repository Structure & Environment
+- [ ] Create project directory structure (see file-structure.mdc)
+- [ ] Initialize Git repository with `.gitignore` (Python, cache/, models/, *.log)
+- [ ] Set up Python virtual environment (Python 3.9+)
+- [ ] Create `requirements.txt` with core dependencies:
+  ```
+  click>=8.0.0
+  pandas>=1.5.0
+  numpy>=1.21.0
+  aiohttp>=3.8.0
+  beautifulsoup4>=4.11.0
+  lightgbm>=3.3.0
+  scikit-learn>=1.1.0
+  pyyaml>=6.0
+  tqdm>=4.64.0
+  fuzzywuzzy>=0.18.0
+  python-levenshtein>=0.12.0
+  shap>=0.41.0
+  ```
+
+### 0.2 Configuration System
+- [ ] Create `config.yaml` with all settings:
+  - Sorare API settings (GraphQL URL, cache TTL, page size)
+  - FBref scraping settings (base URL, concurrency, delays)
+  - Model paths and filenames
+  - Thresholds and weights for scouting logic
+  - Logging configuration
+- [ ] Implement `utils/config.py` for loading/validating config
+- [ ] Create environment variable support for sensitive settings
+
+### 0.3 Core Infrastructure
+- [ ] Implement `utils/logging.py` with file and console handlers
+- [ ] Create `utils/cache.py` for file-based caching with TTL
+- [ ] Set up `utils/database.py` for SQLite persistence
+- [ ] Implement `main.py` CLI skeleton with argparse/click
+
+---
+
+## Phase 1: Data Ingestion [REQUIRED]
+
+### 1.1 Sorare GraphQL Client
+- [ ] **CRITICAL**: Study `schema.graphql` thoroughly before implementation
+- [ ] Implement `data/sorare.py` with `SorareClient` class:
+  - [ ] GraphQL client initialization (no auth required for public data)
+  - [ ] `fetch_competition_players()` - get player universe for competition
+  - [ ] `fetch_player_stats()` - get allAverageStats (LAST_15, LAST_5) for exact enums:
+    ```
+    ACCURATE_PASS, TOTAL_PASS, PASS_ACCURACY
+    ASSIST_PENALTY_WON, GOAL_ASSIST
+    GOALS, ATT_PEN_GOAL, ATT_PEN_MISS, ATT_PEN_TARGET, ATT_PEN_POST
+    TOTAL_SCORING_ATT, ONTARGET_SCORING_ATT, SHOT_ACCURACY, SHOT_EFFICIENCY, BIG_CHANCE_CREATED
+    CORNER_TAKEN, CROSS_ACCURACY, FREEKICK_CROSS, SET_PIECE_TAKEN
+    TOTAL_TACKLE, WON_TACKLE, INTERCEPTION_WON, EFFECTIVE_CLEARANCE, TOTAL_CLEARANCE, CLEARANCE_OFF_LINE, LAST_MAN_TACKLE
+    DUEL_WON, WON_CONTEST
+    SAVES, PARRIES, PENALTIES_SAVED, PENALTY_SAVE, GOAL_KICKS
+    GOALS_CONCEDED, CLEAN_SHEET, CLEAN_SHEET_60, THREE_GOALS_CONCEDED
+    PENALTY_WON, PENALTY_TAKEN, PENALTY_CONCEDED, PENALTY_KICK_MISSED
+    ERROR_LEAD_TO_GOAL, ERROR_LEAD_TO_SHOT, OWN_GOALS
+    RED_CARD, YELLOW_CARD, FOULS, WAS_FOULED
+    MINS_PLAYED, GAME_STARTED, FORMATION_PLACE
+    ```
+  - [ ] `fetch_player_scores()` - get L5/L15 PS averages and max_last15_PS
+  - [ ] `fetch_player_market_data()` - get prices, ownership, scarcity
+  - [ ] `fetch_fixtures()` - get upcoming fixtures and opponents
+  - [ ] Implement async batching for performance
+  - [ ] Add caching with configurable TTL
+
+### 1.2 FBref Data Scraping
+- [ ] Implement `data/fbref.py` with `FBrefScraper` class:
+  - [ ] Rate-limited scraper (aiohttp, respect robots.txt)
+  - [ ] `fetch_player_advanced_stats()` - scrape player pages for:
+    ```
+    xG (per90, per-match), npxG, xA, xGI, xGChain, xGBuildup
+    Shots_per90, Shots_on_target_per90
+    Touches_in_box_per90, Progressive_passes_per90, Progressive_carries_per90
+    Passes_into_final_third, Passes_into_penalty_area
+    Key_passes_per90, Big_chances_created_per90
+    Pressures_per90, Dribbles_completed_per90, Dribble_attempts_per90
+    Aerial_duels_won_per90, Blocks_per90
+    ```
+  - [ ] `fetch_team_stats()` - scrape team defensive stats (team_xGA_per90)
+  - [ ] `map_player_names()` - fuzzy matching Sorare names to FBref names
+  - [ ] Implement caching and error handling for missing players
+  - [ ] Add randomized jitter (0.1-0.5s) between requests
+
+### 1.3 Context Data Sources
+- [ ] Implement `data/context.py`:
+  - [ ] `fetch_lineup_probability()` - starting lineup predictions *(OPTIONAL)*
+  - [ ] `fetch_injury_status()` - injury/suspension data *(OPTIONAL)*
+  - [ ] `calculate_opponent_strength()` - difficulty from team stats
+  - [ ] `get_fixture_context()` - combine fixture and difficulty data
+
+### 1.4 Data Integration
+- [ ] Implement `data/__init__.py`:
+  - [ ] `get_player_universe()` - orchestrate all data fetching
+  - [ ] `create_players_dataframe()` - create canonical players_df schema:
+    ```python
+    {
+      "slug": "morgan-gibbs-white",
+      "name": "Morgan Gibbs-White", 
+      "position": "MID",
+      "team": "Sheffield United",
+      "age": 24,
+      "price_eth": 0.18,
+      "ownership_pct": 0.025,
+      "scarcity": "rare",
+      "L15_PS": 49.2,
+      "L5_PS": 54.3,
+      "max_last15_PS": 79,
+      "minutes_per_match": 82,
+      "starting_pct": 0.88,
+      "sorare_ACCURATE_PASS_last15": 32.5,
+      "sorare_TOTAL_SCORING_ATT_last15": 2.1,
+      "fbref_xG_per90": 0.36,
+      "fbref_xA_per90": 0.08,
+      "next_fixture_opponent": "Everton",
+      "next_fixture_home": true
+    }
+    ```
+
+---
+
+## Phase 2: Feature Engineering [REQUIRED]
+
+### 2.1 Core Feature Engineering
+- [ ] Implement `data/features.py`:
+  - [ ] `engineer_features()` - main feature engineering pipeline
+  - [ ] `calculate_derived_signals()` - compute exact formulas:
+    ```python
+    shots_per_match = TOTAL_SCORING_ATT
+    xG_per_match = fbref_xG_per90 * minutes_per_match / 90
+    xG_minus_goals = xG_per_match - GOALS
+    xA_minus_assists = xA_per_match - GOAL_ASSIST
+    big_chance_conversion = goals_from_big_chance / big_chances_created
+    value_index = (predicted_PS - L15_PS) / (price_eth + 1e-6)
+    reliance_DS_pct = predicted_DS / (predicted_DS + predicted_AAS)
+    consistency_std = std(last_15_scores)
+    availability_score = clamp(starting_pct * (minutes_per_match / 90), 0, 1)
+    reversion_confidence = max(0, xG_minus_goals) * availability_score * fixture_factor
+    ```
+  - [ ] `normalize_position_features()` - position-specific feature scaling
+  - [ ] `handle_missing_values()` - deal with missing FBref data
+  - [ ] `create_feature_matrix()` - convert to ML-ready format
+
+### 2.2 Feature Group Classification
+- [ ] Define feature groups for model decomposition:
+  - **Decisive Features**: goals, assists, penalties, last-man events, errors, red cards, penalty saves, clean sheets
+  - **All-Around Features**: passes, tackles, interceptions, saves, duels, clearances, progressive actions, pressures
+  - **Context Features**: fixture difficulty, opponent strength, home/away
+
+---
+
+## Phase 3: Machine Learning Models [REQUIRED]
+
+### 3.1 Model Architecture
+- [ ] Implement `models/trainer.py`:
+  - [ ] `train_position_models()` - separate models for GK/DEF/MID/FWD
+  - [ ] For each position, train 3 models:
+    - `train_full_model()` - all features → L15_PS
+    - `train_ds_model()` - decisive features → DS component
+    - `train_aas_model()` - all-around features → AAS component
+  - [ ] Use LightGBM as primary (fast, handles missing values)
+  - [ ] Implement Ridge regression as baseline for interpretability
+  - [ ] `evaluate_model()` - compute RMSE, MAE, R² metrics
+  - [ ] `save_model_artifacts()` - save with versioning metadata
+  - [ ] `cross_validate()` - time-based train/test splits
+
+### 3.2 Model Prediction
+- [ ] Implement `models/predictor.py`:
+  - [ ] `ModelPredictor` class to load all saved models
+  - [ ] `predict_full_ps()` - predict overall PS using full model
+  - [ ] `predict_ds_component()` - predict decisive score component
+  - [ ] `predict_aas_component()` - predict all-around score component
+  - [ ] `calculate_reliance_ds_pct()` - compute DS/(DS+AAS) ratio
+
+### 3.3 Model Explainability *(OPTIONAL)*
+- [ ] Implement `models/explainer.py`:
+  - [ ] `generate_shap_values()` - compute SHAP feature importance
+  - [ ] `decompose_ds_vs_aas()` - break down importance by feature groups
+  - [ ] `explain_prediction()` - generate explanation for individual player
+  - [ ] `feature_importance_summary()` - aggregate across predictions
+
+### 3.4 Model Integration
+- [ ] Implement `models/__init__.py`:
+  - [ ] `load_models()` - load all trained models for prediction
+  - [ ] `predict_player_scores()` - generate predictions for all players
+
+---
+
+## Phase 4: Scouting Logic [REQUIRED]
+
+### 4.1 Scouting Infrastructure
+- [ ] Implement `scouting/__init__.py`:
+  - [ ] `run_scouting()` - main orchestrator based on type
+  - [ ] `filter_eligible_players()` - apply minute/availability filters
+
+### 4.2 Undervalued Player Logic
+- [ ] Implement `scouting/undervalued.py`:
+  - [ ] `rank_undervalued_players()` - main algorithm:
+    ```python
+    predicted_PS = PS_full_model(features)
+    predicted_DS = PS_DS_model(decisive_features)
+    predicted_AAS = PS_AAS_model(all_around_features)
+    
+    Underperf_abs = predicted_PS - L15_PS
+    Underperf_pct = Underperf_abs / (predicted_PS + eps)
+    Value_Index = Underperf_abs / (price_eth + eps)
+    Value_Index_adj = Value_Index * (1 - ownership_pct)  # optional
+    ```
+  - [ ] Apply filters:
+    - minutes_per_match >= 45 OR expected_minutes_increase == true
+    - starting_pct >= 0.4 OR flagged for expected promotion
+    - Not injured/suspended
+    - match_samples >= 3
+  - [ ] Rank by Value_Index_adj desc, tie-breaker: Underperf_abs, predicted_PS, starting_pct
+  - [ ] `select_top_per_position()` - get top 3 per position
+
+### 4.3 Best Player Logic
+- [ ] Implement `scouting/best.py`:
+  - [ ] `rank_best_players()` - main algorithm:
+    ```python
+    Strength = 0.35*L5_PS + 0.30*L15_PS + 0.15*max_last15_PS + 0.15*predicted_PS + 0.05*(1/consistency_std)
+    Availability = availability_score
+    Strength_adj = Strength * Availability
+    ```
+  - [ ] `normalize_by_position()` - position z-score normalization
+  - [ ] Rank by Strength_adj desc
+  - [ ] `select_top_per_position()` - get top 3 per position
+
+---
+
+## Phase 5: Output & Interface [REQUIRED]
+
+### 5.1 Output Formatting
+- [ ] Implement `output/__init__.py`:
+  - [ ] `render_output()` - main orchestrator (console + CSV)
+  - [ ] `format_results()` - prepare data for display
+
+### 5.2 Console Output
+- [ ] Implement `output/console.py`:
+  - [ ] `print_position_table()` - formatted table per position:
+    ```
+    Rank | Player (Team) | Price(ETH) | L15_PS | L5_PS | Pred_PS | Underperf | ValueIndex | Reliance_DS% | Consistency_std | mins | xG | xA | Flags
+    ```
+  - [ ] `print_summary()` - 1-2 sentence summary per position
+  - [ ] `format_table_row()` - format individual player row
+  - [ ] `calculate_position_averages()` - compute position-level stats
+
+### 5.3 Data Export *(OPTIONAL)*
+- [ ] Implement `output/export.py`:
+  - [ ] `export_to_csv()` - export results to CSV file
+  - [ ] `export_to_json()` - export results to JSON file with structure:
+    ```json
+    {
+      "timestamp": "2025-09-13T12:34:00Z",
+      "command": {"competition":"contender", "type":"undervalued"},
+      "results": {
+        "FWD": [{
+          "rank": 1,
+          "slug": "player-slug",
+          "name": "Player Name",
+          "team": "Team",
+          "price_eth": 0.12,
+          "L15_PS": 41.2,
+          "predicted_PS": 57.7,
+          "underperf_abs": 16.5,
+          "value_index": 137.5,
+          "reliance_DS_pct": 0.61
+        }]
+      }
+    }
+    ```
+
+### 5.4 CLI Interface
+- [ ] Complete `main.py` implementation:
+  - [ ] `parse_args()` - handle CLI arguments:
+    - `--competition <champion|challenger|contender>` [REQUIRED]
+    - `--type <undervalued|best>` [REQUIRED]
+    - `--limit N` [OPTIONAL, default: 300]
+    - `--position <GK|DEF|MID|FWD>` [OPTIONAL, default: all]
+    - `--csv PATH` [OPTIONAL]
+    - `--retrain` [OPTIONAL]
+    - `--verbose` [OPTIONAL]
+  - [ ] `run_pipeline()` - execute full data pipeline
+  - [ ] Error handling and graceful degradation
+
+---
+
+## Phase 6: Storage & Caching [REQUIRED]
+
+### 6.1 Database Layer
+- [ ] Complete `utils/database.py`:
+  - [ ] Create SQLite schema: players, player_stats, player_prices, predictions
+  - [ ] `store_player_snapshot()` - save player data snapshots
+  - [ ] `store_predictions()` - save model predictions
+  - [ ] `get_historical_data()` - retrieve data for training
+  - [ ] `cleanup_old_data()` - remove old snapshots
+
+### 6.2 Cache Management
+- [ ] Complete `utils/cache.py`:
+  - [ ] File-based cache with TTL support
+  - [ ] `get_cached()` / `set_cached()` with validation
+  - [ ] `clear_expired()` - automatic cleanup
+  - [ ] Cache GraphQL responses (86400s), FBref responses (86400s), prices (3600s)
+
+---
+
+## Phase 7: Testing & Validation [REQUIRED]
+
+### 7.1 Unit Tests
+- [ ] Implement `tests/test_data.py`:
+  - [ ] Test GraphQL client returns expected enums
+  - [ ] Test FBref scraper returns numeric values
+  - [ ] Test feature engineering functions with exact values
+  - [ ] Test player name mapping accuracy
+
+- [ ] Implement `tests/test_models.py`:
+  - [ ] Test model training pipeline
+  - [ ] Test prediction generation and shapes
+  - [ ] Test model serialization/deserialization
+  - [ ] Test feature importance calculations
+
+- [ ] Implement `tests/test_scouting.py`:
+  - [ ] Test undervalued ranking algorithm
+  - [ ] Test best player ranking algorithm
+  - [ ] Test position-based filtering
+  - [ ] Test output schema compliance
+
+### 7.2 Integration Tests
+- [ ] Implement `tests/integration.py`:
+  - [ ] End-to-end test with small player subset (10 players)
+  - [ ] Test CLI command execution
+  - [ ] Test caching behavior and TTL
+  - [ ] Test error handling and graceful failures
+
+### 7.3 Model Evaluation
+- [ ] Offline evaluation metrics:
+  - [ ] Regression: RMSE, MAE, R² (predicted_PS vs actual L15_PS)
+  - [ ] Top-K evaluation: Precision@3, Precision@10
+  - [ ] Calibration: mean(predicted - observed)
+
+---
+
+## Phase 8: Performance & Polish [OPTIONAL]
+
+### 8.1 Performance Optimization
+- [ ] Async/await optimization for data fetching
+- [ ] Vectorized feature engineering with NumPy
+- [ ] Memory-efficient data processing for large player sets
+- [ ] Progress bars for long operations (tqdm)
+
+### 8.2 Advanced Features *(OPTIONAL)*
+- [ ] `--retrain` flag implementation:
+  - [ ] Retrain models using stored snapshots
+  - [ ] Cross-validation with automated metric reports
+  - [ ] Model versioning with metadata (date, RMSE, features)
+
+- [ ] SHAP explainability integration:
+  - [ ] Feature contribution explanations
+  - [ ] DS vs AAS decomposition visualization
+
+### 8.3 Monitoring & Logging
+- [ ] Complete `utils/logging.py`:
+  - [ ] Structured logging with timestamps
+  - [ ] Error logging to separate file
+  - [ ] Performance metrics logging
+  - [ ] Progress tracking for batch operations
+
+---
+
+## Phase 9: Documentation & Deployment [OPTIONAL]
+
+### 9.1 Documentation
+- [ ] README.md with installation and usage examples
+- [ ] CLI help documentation
+- [ ] Configuration guide
+- [ ] Model interpretation guide
+
+### 9.2 Packaging *(OPTIONAL)*
+- [ ] setup.py for pip installation
+- [ ] Docker containerization
+- [ ] CI/CD pipeline for testing
+
+---
+
+## Success Criteria
+
+### Minimum Viable Product (MVP)
+✅ **Core CLI works**: `sorare-scout --competition contender --type undervalued`
+✅ **Data pipeline**: Fetches Sorare + FBref data, merges successfully
+✅ **Models**: Trains and predicts for all 4 positions (GK/DEF/MID/FWD)
+✅ **Output**: Console tables with top 3 per position, all required metrics
+✅ **Performance**: Completes full pipeline in < 5 minutes for 300 players
+
+### Full Feature Set
+✅ **All scouting types**: Both undervalued and best algorithms work
+✅ **Export options**: CSV and JSON export functional
+✅ **Caching**: Sub-minute responses on subsequent runs
+✅ **Testing**: 80%+ test coverage, integration tests pass
+✅ **Error handling**: Graceful degradation when data sources fail
+
+---
+
+## Implementation Notes
+
+### Critical Dependencies
+1. **Must read schema.graphql before any Sorare API work**
+2. **Must read sorare-scoring.mdc to understand PS calculation**
+3. **Feature engineering formulas must be exactly as specified**
+4. **Position-specific models are required for accuracy**
+
+### Technical Constraints
+- Python 3.9+ required for typing features
+- LightGBM for production models (Ridge for baseline)
+- Async/await for I/O performance
+- SQLite for simplicity (no external DB required)
+- File-based caching (no Redis required)
+
+### Risk Mitigation
+- FBref scraping may fail → graceful fallback to Sorare-only features
+- GraphQL schema changes → comprehensive error handling
+- Rate limiting → respect robots.txt, implement backoff
+- Missing player data → flag and continue processing
+
+---
+
+## Next Actions
+1. **Phase 0**: Set up project structure and basic CLI
+2. **Phase 1.1**: Implement Sorare GraphQL client (study schema.graphql first)
+3. **Phase 1.2**: Build FBref scraper with rate limiting
+4. **Phase 2**: Create feature engineering pipeline
+5. **Phase 3**: Train initial models and test predictions
+
+This plan provides a complete roadmap from empty repository to fully functional Sorare scouting CLI. Each phase builds on the previous ones, with clear success criteria and optional enhancements marked throughout.

@@ -1,0 +1,239 @@
+---
+description: File structure and function organization for sorare-scout CLI
+alwaysApply: true
+---
+
+# Sorare Scout - File Structure & Function Organization
+
+## Root Level Structure
+```
+sorare-scout/
+├── main.py                    # CLI entry point
+├── config.yaml               # Configuration file
+├── requirements.txt           # Python dependencies
+├── schema.graphql            # Sorare GraphQL schema
+├── sorare_all_around_score.csv # Scoring reference data
+├── data/                     # Data sources and processing
+├── models/                   # ML models and training
+├── scouting/                 # Scouting logic and algorithms
+├── output/                   # Output formatting and export
+├── utils/                    # Shared utilities
+├── cache/                    # Cached data (runtime)
+└── tests/                    # Unit and integration tests
+```
+
+## File-by-File Function Definitions
+
+### `main.py` - CLI Entry Point
+**Functions:**
+- `main()` - Parse CLI arguments and orchestrate pipeline
+- `parse_args()` - Handle CLI argument parsing and validation
+- `load_config()` - Load configuration from config.yaml
+- `setup_logging()` - Configure logging based on verbosity level
+- `run_pipeline()` - Execute the full data pipeline for given competition/type
+
+### `config.yaml` - Configuration File
+**Structure:** YAML configuration with sections for:
+- Sorare API settings (URL, cache TTL, page size)
+- FBref scraping settings (base URL, concurrency, delays)
+- Model paths and filenames
+- Thresholds and weights for scouting logic
+- Logging configuration
+
+### `data/__init__.py`
+**Functions:**
+- `get_player_universe()` - Main orchestrator to fetch and merge all player data
+- `create_players_dataframe()` - Create canonical players_df schema
+
+### `data/sorare.py` - Sorare GraphQL Data Source
+**Functions:**
+- `SorareClient.__init__()` - Initialize GraphQL client with auth
+- `fetch_competition_players()` - Get player universe for competition
+- `fetch_player_stats()` - Get allAverageStats for LAST_15 and LAST_5
+- `fetch_player_scores()` - Get historical PS values (L5, L15, max)
+- `fetch_player_market_data()` - Get prices, ownership, scarcity
+- `fetch_fixtures()` - Get upcoming fixtures and opponents
+- `_cache_request()` - Cache GraphQL responses with TTL
+- `_build_player_query()` - Construct GraphQL queries for player data
+
+### `data/fbref.py` - FBref Scraping Data Source
+**Functions:**
+- `FBrefScraper.__init__()` - Initialize scraper with rate limiting
+- `fetch_player_advanced_stats()` - Scrape player page for xG, xA, etc.
+- `fetch_team_stats()` - Scrape team defensive stats for opponent strength
+- `map_player_names()` - Fuzzy match Sorare names to FBref names
+- `parse_player_page()` - Extract stats from FBref player page HTML/JSON
+- `parse_team_page()` - Extract team-level stats
+- `_cache_response()` - Cache scraping responses with TTL
+- `_respect_rate_limits()` - Handle delays and politeness
+
+### `data/context.py` - Additional Context Data
+**Functions:**
+- `fetch_lineup_probability()` - Scrape starting lineup predictions
+- `fetch_injury_status()` - Get injury/suspension data
+- `calculate_opponent_strength()` - Compute difficulty from team stats
+- `get_fixture_context()` - Combine fixture and difficulty data
+
+### `data/features.py` - Feature Engineering
+**Functions:**
+- `engineer_features()` - Main feature engineering pipeline
+- `calculate_derived_signals()` - Compute xG_minus_goals, value_index, etc.
+- `normalize_position_features()` - Position-specific feature scaling
+- `handle_missing_values()` - Deal with missing FBref data
+- `create_feature_matrix()` - Convert to ML-ready format
+
+### `models/__init__.py`
+**Functions:**
+- `load_models()` - Load all trained models for prediction
+- `predict_player_scores()` - Generate predictions for all players
+
+### `models/trainer.py` - Model Training
+**Functions:**
+- `train_position_models()` - Train all models for a position (GK/DEF/MID/FWD)
+- `train_full_model()` - Train PS_full_model (all features → L15_PS)
+- `train_ds_model()` - Train PS_DS_model (decisive features → DS component)
+- `train_aas_model()` - Train PS_AAS_model (all-around features → AAS component)
+- `evaluate_model()` - Compute RMSE, MAE, R² metrics
+- `save_model_artifacts()` - Save models with versioning metadata
+- `cross_validate()` - Time-based train/test splits
+
+### `models/predictor.py` - Model Prediction
+**Functions:**
+- `ModelPredictor.__init__()` - Load saved models for all positions
+- `predict_full_ps()` - Predict overall PS using full model
+- `predict_ds_component()` - Predict decisive score component
+- `predict_aas_component()` - Predict all-around score component
+- `calculate_reliance_ds_pct()` - Compute DS/(DS+AAS) ratio
+- `_load_position_models()` - Load 3 models per position
+
+### `models/explainer.py` - Model Explainability
+**Functions:**
+- `generate_shap_values()` - Compute SHAP feature importance
+- `decompose_ds_vs_aas()` - Break down importance by feature groups
+- `explain_prediction()` - Generate explanation for individual player
+- `feature_importance_summary()` - Aggregate feature importance across predictions
+
+### `scouting/__init__.py`
+**Functions:**
+- `run_scouting()` - Main scouting orchestrator based on type
+- `filter_eligible_players()` - Apply minute/availability filters
+
+### `scouting/undervalued.py` - Undervalued Player Logic
+**Functions:**
+- `rank_undervalued_players()` - Main undervalued ranking algorithm
+- `calculate_underperformance()` - Compute predicted_PS - L15_PS
+- `calculate_value_index()` - Compute underperf / price_eth
+- `apply_ownership_adjustment()` - Adjust for low ownership
+- `filter_playing_time()` - Filter by minutes and starting probability
+- `select_top_per_position()` - Get top 3 per position
+
+### `scouting/best.py` - Best Player Logic
+**Functions:**
+- `rank_best_players()` - Main best player ranking algorithm
+- `calculate_strength_score()` - Weighted combination of L5/L15/max/predicted PS
+- `calculate_availability_score()` - Starting probability * minutes factor
+- `normalize_by_position()` - Position z-score normalization
+- `select_top_per_position()` - Get top 3 per position
+
+### `output/__init__.py`
+**Functions:**
+- `render_output()` - Main output orchestrator (console + CSV)
+- `format_results()` - Prepare data for display
+
+### `output/console.py` - Console Output
+**Functions:**
+- `print_position_table()` - Print formatted table for each position
+- `print_summary()` - Print 1-2 sentence summary per position
+- `format_table_row()` - Format individual player row
+- `calculate_position_averages()` - Compute position-level stats for summary
+
+### `output/export.py` - Data Export
+**Functions:**
+- `export_to_csv()` - Export results to CSV file
+- `export_to_json()` - Export results to JSON file
+- `create_output_schema()` - Structure results for export
+- `validate_output_format()` - Ensure output matches expected schema
+
+### `utils/cache.py` - Caching Utilities
+**Functions:**
+- `CacheManager.__init__()` - Initialize file-based cache
+- `get_cached()` - Retrieve cached data if valid
+- `set_cached()` - Store data in cache with TTL
+- `is_cache_valid()` - Check if cached data is still fresh
+- `clear_expired()` - Remove expired cache entries
+
+### `utils/database.py` - SQLite Database
+**Functions:**
+- `DatabaseManager.__init__()` - Initialize SQLite connection
+- `create_tables()` - Create schema for players, stats, predictions
+- `store_player_snapshot()` - Save player data snapshot
+- `store_predictions()` - Save model predictions
+- `get_historical_data()` - Retrieve data for training
+- `cleanup_old_data()` - Remove old snapshots
+
+### `utils/logging.py` - Logging Utilities
+**Functions:**
+- `setup_logger()` - Configure logger with file and console handlers
+- `log_progress()` - Progress logging with tqdm integration
+- `log_error_and_continue()` - Error handling for non-critical failures
+- `log_performance_metrics()` - Log timing and performance stats
+
+### `utils/validation.py` - Data Validation
+**Functions:**
+- `validate_player_data()` - Ensure player data meets requirements
+- `validate_features()` - Check feature data types and ranges
+- `validate_predictions()` - Ensure predictions are reasonable
+- `check_data_completeness()` - Report missing data statistics
+
+### `tests/test_data.py` - Data Source Tests
+**Functions:**
+- `test_sorare_fetch()` - Test GraphQL data fetching
+- `test_fbref_scraping()` - Test FBref scraper
+- `test_feature_engineering()` - Test derived feature calculations
+- `test_data_merging()` - Test data source integration
+
+### `tests/test_models.py` - Model Tests
+**Functions:**
+- `test_model_training()` - Test model training pipeline
+- `test_model_prediction()` - Test prediction generation
+- `test_model_loading()` - Test model serialization/deserialization
+- `test_feature_importance()` - Test SHAP explainability
+
+### `tests/test_scouting.py` - Scouting Logic Tests
+**Functions:**
+- `test_undervalued_ranking()` - Test undervalued algorithm
+- `test_best_ranking()` - Test best player algorithm
+- `test_position_filtering()` - Test position-based filtering
+- `test_output_format()` - Test output schema compliance
+
+### `tests/integration.py` - End-to-End Tests
+**Functions:**
+- `test_full_pipeline()` - Test complete pipeline with sample data
+- `test_cli_commands()` - Test CLI argument parsing and execution
+- `test_caching_behavior()` - Test cache TTL and invalidation
+- `test_error_handling()` - Test graceful failure modes
+
+## Key Design Principles
+
+1. **Single Responsibility**: Each file has a clear, focused purpose
+2. **Separation of Concerns**: Data sources, processing, modeling, and output are separate
+3. **Minimal Nesting**: Only 4 main folders (data/, models/, scouting/, output/) plus utils/
+4. **Clear Dependencies**: Data → Models → Scouting → Output flow
+5. **Testability**: Each module has corresponding test file
+6. **Configuration-Driven**: All thresholds and settings in config.yaml
+7. **Caching Strategy**: Centralized cache management for performance
+8. **Error Handling**: Graceful degradation when data sources fail
+
+## File Interaction Flow
+
+```
+main.py → config.yaml
+       → data/__init__.py → data/sorare.py + data/fbref.py + data/context.py
+                         → data/features.py
+       → models/predictor.py → models/trainer.py (for --retrain)
+       → scouting/__init__.py → scouting/undervalued.py OR scouting/best.py
+       → output/__init__.py → output/console.py + output/export.py
+       → utils/* (used throughout)
+```
+
+This structure keeps the project organized while avoiding over-engineering. Each file has a clear purpose and the dependency flow is linear and predictable.

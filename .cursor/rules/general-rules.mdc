@@ -1,0 +1,5 @@
+---
+alwaysApply: true
+---
+Always read the schema.graphql file before writing any code to do with the Sorare API.
+Always read sorare-scoring.mdc to understand exactly how the scoring matrix works

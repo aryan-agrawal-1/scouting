@@ -1,0 +1,506 @@
+---
+description:
+globs:
+alwaysApply: true
+---
+1. Project Overview
+
+Name: sorare-scout (CLI)
+Goal: Provide fast, reproducible scouting output for Sorare players. Given a competition and scouting type, the tool returns the top 3 players per position with scores, reliability breakdown (Decisive vs All-Around), and undervaluation signals. No frontend required — CLI only.
+
+Primary Commands
+
+sorare-scout --competition <champion|challenger|contender> --type <undervalued|best> [--limit N] [--position POS] [--csv PATH] [--retrain]
+
+2. High-Level Pipeline (canonical; run for any competition/type)
+
+CLI parse → load options & flags.
+
+Load config & caches → DB (SQLite), TTL, model files.
+
+Fetch player universe for competition (Sorare GraphQL).
+
+Batch fetch Sorare data (async): allAverageStats (LAST_15, LAST_5), L5/L15 PS, price, ownership, scarcity, minutes, started flags.
+
+Fetch FBref advanced stats (scrape per player/team pages; cached).
+
+Fetch context: fixtures (Sorare), opponent strength (derived from FBref team stats or FiveThirtyEight if desired), lineup probability / injuries (scrape).
+
+Merge into canonical players_df (one row per player; see schema below).
+
+Feature engineering (vectorized): per-match/per90, derived signals (xG_minus_goals, big_chance_conversion, etc.).
+
+Predict PS & components using saved models (per-position models):
+
+predicted_PS (full model)
+
+predicted_DS (decisive-only model)
+
+predicted_AAS (all-around-only model)
+
+Compute scouting metrics (undervalued/value_index/underperf, or best/strength).
+
+Filter / rank → pick top 3 per position.
+
+Render output (console tables + CSV optional).
+
+Persist caches & logs.
+
+3. Data Sources & Exact Data Points
+3.1 Sorare GraphQL (primary — allAverageStats)
+
+Use player(slug) → allAverageStats(limit: LAST_15) and ALL_5. Collect these enums exactly:
+
+ACCURATE_PASS, TOTAL_PASS, PASS_ACCURACY
+
+ASSIST_PENALTY_WON, GOAL_ASSIST
+
+GOALS, ATT_PEN_GOAL, ATT_PEN_MISS, ATT_PEN_TARGET, ATT_PEN_POST
+
+TOTAL_SCORING_ATT, ONTARGET_SCORING_ATT, SHOT_ACCURACY, SHOT_EFFICIENCY, BIG_CHANCE_CREATED
+
+CORNER_TAKEN, CROSS_ACCURACY, FREEKICK_CROSS, SET_PIECE_TAKEN
+
+TOTAL_TACKLE, WON_TACKLE, INTERCEPTION_WON, EFFECTIVE_CLEARANCE, TOTAL_CLEARANCE, CLEARANCE_OFF_LINE, LAST_MAN_TACKLE
+
+DUEL_WON, WON_CONTEST
+
+SAVES, PARRIES, PENALTIES_SAVED, PENALTY_SAVE, GOAL_KICKS
+
+GOALS_CONCEDED, CLEAN_SHEET, CLEAN_SHEET_60, THREE_GOALS_CONCEDED
+
+PENALTY_WON, PENALTY_TAKEN, PENALTY_CONCEDED, PENALTY_KICK_MISSED
+
+ERROR_LEAD_TO_GOAL, ERROR_LEAD_TO_SHOT, OWN_GOALS
+
+RED_CARD, YELLOW_CARD, FOULS, WAS_FOULED
+
+MINS_PLAYED, GAME_STARTED, FORMATION_PLACE
+
+Market Data: current_price, last_sale_price, ownership_pct, scarcity, card_supply
+
+PS values: L5_avg_PS, L15_avg_PS, max_last15_PS
+
+Sample GraphQL snip
+
+query player {
+  football {
+    player(slug: "morgan-gibbs-white") {
+      allAverageStats(limit: LAST_15) {
+        lastValues
+        stat
+        value
+      }
+      lastScores(limit: 15) { value, match { date } } 
+      prices { currentPrice { amount, currency } }
+      ownership
+      slug
+      position
+      team { name, slug }
+    }
+  }
+}
+
+3.2 FBref (external advanced stats — scraping)
+
+Collect per-player (and per-team where useful):
+
+xG (per90, per-match)
+
+npxG (non-penalty xG)
+
+xA (per90, per-match)
+
+xGI = xG + xA
+
+xGChain, xGBuildup (if available)
+
+Shots_per90, Shots_on_target_per90
+
+Touches_in_box_per90, Touches_in_box_total
+
+Progressive_passes_per90, Progressive_carries_per90
+
+Passes_into_final_third, Passes_into_penalty_area
+
+Key_passes_per90, Big_chances_created_per90 (FBref key passes may match Sorare's big chance)
+
+Pressures_per90 (total)
+
+Dribbles_completed_per90, Dribble_attempts_per90
+
+Aerial_duels_won_per90, Blocks_per90
+
+Team-level: team_xGA_per90 (useful for opponent difficulty)
+
+Access pattern: scrape player page JSON/HTML tables on FBref. Cache responses. Map by (player name, team, season). Use fuzzy matching for name differences.
+
+3.3 Fixtures & Context
+
+Fixtures (from Sorare API) → next opponent, home/away, date.
+
+Opponent strength: compute from FBref team stats (goals conceded per90, xGA per90).
+
+Starting probability / lineup: scrape SofaScore/FotMob or use last lineup trends.
+
+4. Data Model (canonical players_df schema)
+
+Each row = 1 player (id = sorare_player_slug).
+
+Core fields (examples):
+
+{
+  "slug": "morgan-gibbs-white",
+  "name": "Morgan Gibbs-White",
+  "position": "MID",
+  "team": "Sheffield United",
+  "age": 24,
+  "price_eth": 0.18,
+  "ownership_pct": 0.025,
+  "scarcity": "rare",
+  "L15_PS": 49.2,
+  "L5_PS": 54.3,
+  "max_last15_PS": 79,
+  "minutes_per_match": 82,
+  "starting_pct": 0.88,
+  "sorare_ACCURATE_PASS_last15": 32.5,
+  "sorare_TOTAL_SCORING_ATT_last15": 2.1,
+  "...": "...",
+  "fbref_xG_per90": 0.36,
+  "fbref_xA_per90": 0.08,
+  "fbref_prog_passes_per90": 4.2,
+  "next_fixture_opponent": "Everton",
+  "next_fixture_home": true
+}
+
+
+All Sorare allAverageStats fields are kept prefixed with sorare_ and suffixed with the window (e.g., _L15, _L5) where appropriate. FBref features prefixed with fbref_.
+
+5. Feature Engineering — Derived Signals (exact computations)
+
+shots_per_match = TOTAL_SCORING_ATT (Sorare)
+
+xG_per_match = fbref_xG_per90 * minutes_per_match / 90
+
+xG_minus_goals = xG_per_match - GOALS
+
+xA_minus_assists = xA_per_match - GOAL_ASSIST
+
+big_chance_conversion = goals_from_big_chance / big_chances_created (if available)
+
+value_index = (predicted_PS - L15_PS) / (price_eth + eps) (eps = 1e-6)
+
+reliance_DS_pct = predicted_DS / (predicted_DS + predicted_AAS) (if denom = 0 → handle)
+
+consistency_std = std(last_15_scores)
+
+availability_score = clamp(starting_pct * (minutes_per_match / 90), 0, 1)
+
+reversion_confidence = max(0, xG_minus_goals) * availability_score * fixture_factor
+
+6. Models & Explainability
+6.1 Model Strategy (exact)
+
+Separate per-position models: GK, DEF, MID, FWD. This gives better feature relevance and performance.
+
+Three models per position:
+
+PS_full_model → all features (Sorare + FBref + context) → target = L15_PS (or match-level PS if available).
+
+PS_DS_model → decisive-only features (goals, assists, penalties, last-man events, errors, red card, penalties saved, etc.) → target = DS component or proportion of L15_PS.
+
+PS_AAS_model → all-around-only features (passes, tackles, interceptions, saves, duels, clearances, progressive actions, pressures).
+
+Model type: LightGBM (fast, handles missing, feature importance). Start with Ridge for baseline interpretability. Save models with versioning.
+
+6.2 Training Target & Data
+
+Primary training target: L15_PS (continuous 0–100). If historical per-match PS is available, you can train on per-match PS and aggregate predictions to per-player.
+
+Train/test split: time-based (train on older seasons/weeks, validate on latest).
+
+Evaluation metrics:
+
+Regression: RMSE, MAE, R^2.
+
+For ranked output (top-k): Precision@K (are top picks actually high performers?).
+
+Calibration: mean(predicted_PS − actual_PS).
+
+6.3 Explainability
+
+Use SHAP values for PS_full_model to:
+
+indicate feature contributions to predicted_PS.
+
+decompose importance into decisive vs all-around groups (feature grouping).
+
+The reliance_DS_pct can be computed by either:
+
+Dual-model decomposition: predicted_DS / (predicted_DS + predicted_AAS), or
+
+Feature-group SHAP sum: sum(SHAP for DS features) / sum(abs(SHAP for all features)) (gives sign-aware ratio).
+
+7. Exact Scouting Logic (how --type processing runs)
+7.1 --type undervalued (exact steps)
+
+Input: players_df with models & FBref merged.
+
+predicted_PS = PS_full_model(features)
+predicted_DS = PS_DS_model(decisive_features)
+predicted_AAS = PS_AAS_model(all_around_features)
+
+Underperf_abs = predicted_PS - L15_PS
+Underperf_pct = Underperf_abs / (predicted_PS + eps)
+
+Value_Index = Underperf_abs / (price_eth + eps)
+Value_Index_adj = Value_Index * (1 - ownership_pct) (optional)
+
+Filter:
+
+minutes_per_match >= 45 OR expected_minutes_increase == true
+
+starting_pct >= 0.4 OR flagged for expected promotion (use lineup/fluctuations)
+
+Not injured/suspended.
+
+match_samples >= 3
+
+Rank by Value_Index_adj desc, tie-breaker: Underperf_abs, predicted_PS, starting_pct.
+
+Select Top 3 per position; generate output rows with required fields + flags.
+
+Compute reliability: reliance_DS_pct for each player.
+
+Return console table + JSON/CSV.
+
+7.2 --type best (exact steps)
+
+Input: players_df.
+
+Compute statistics: L5_PS, L15_PS, max_last15_PS, consistency_std, predicted_PS.
+
+Strength = 0.35*L5_PS + 0.30*L15_PS + 0.15*max_last15_PS + 0.15*predicted_PS + 0.05*(1/consistency_std) (configurable weights).
+
+Availability = availability_score (see above). Strength_adj = Strength * Availability.
+
+Normalize Strength_adj to position z-score.
+
+Rank by Strength_adj desc.
+
+Select Top 3 per position and compute reliance_DS_pct.
+
+Return console table + JSON/CSV.
+
+8. Output Specification (machine & human friendly)
+8.1 Console output (human)
+
+For each position (GK, DEF, MID, FWD) print a compact table with columns:
+
+Rank | Player (Team) | Price(ETH) | L15_PS | L5_PS | Pred_PS | Underperf | ValueIndex | Reliance_DS% | Consistency_std | mins | xG | xA | Flags
+
+
+Followed by a 1–2 sentence summary:
+
+Top FWDs: 1) NameA (Team) — ValueIndex 128.3, Underperf +15.2 pts, Reliance_DS 62%
+Notes: FWD group relies heavily on decisive events (avg Reliance_DS 61%); prefer those with higher AAS share for steadier returns.
+
+8.2 JSON output (example structure)
+{
+  "timestamp": "2025-09-13T12:34:00Z",
+  "command": {"competition":"contender", "type":"undervalued"},
+  "results": {
+    "FWD": [
+      {
+        "rank": 1,
+        "slug": "player-slug",
+        "name": "Player Name",
+        "team": "Team",
+        "price_eth": 0.12,
+        "L15_PS": 41.2,
+        "L5_PS": 46.3,
+        "predicted_PS": 57.7,
+        "underperf_abs": 16.5,
+        "value_index": 137.5,
+        "reliance_DS_pct": 0.61,
+        "consistency_std": 8.2,
+        "minutes_per_match": 84,
+        "fbref_xG_per90": 0.38,
+        "flags": ["HotStreak"]
+      }
+    ]
+  }
+}
+
+9. Evaluation, Tests & Metrics
+
+Offline evaluation
+
+Regression (predicted_PS vs actual L15_PS): RMSE, MAE, R²
+
+Top-K evaluation: Precision@3, Precision@10 on held-out weeks (did top picks score above a threshold next week?)
+
+Calibration: mean(pred − obs)
+
+Unit tests
+
+GraphQL fetch returns expected enums and non-empty allAverageStats.
+
+FBref scraper returns numeric xG values and can map player names.
+
+Feature engineering functions (xG_minus_goals, value_index) have exact numeric tests.
+
+Model I/O: load & predict shapes are validated.
+
+Integration tests
+
+End-to-end for a small competition subset (10 players): run full pipeline and assert output schema and top-3 per position present.
+
+10. Engineering Details & Config
+10.1 Config (example, YAML)
+sorare:
+  graphql_url: "https://api.sorare.com/graphql"
+  cache_ttl:
+    prices: 3600
+    stats: 86400
+  page_size: 50
+
+fbref:
+  base_url: "https://fbref.com"
+  cache_ttl: 86400
+  scrape_concurrency: 5
+
+model:
+  position_models_dir: "./models/"
+  full_model: "lightgbm_full_{pos}.bin"
+  ds_model: "lightgbm_ds_{pos}.bin"
+  aas_model: "lightgbm_aas_{pos}.bin"
+
+scraper:
+  user_agent: "sorare-scout/1.0 (+email@example.com)"
+  max_retries: 3
+  delay_between_requests: 0.5
+
+10.2 Rate limiting & politeness
+
+Use aiohttp with concurrency limit (default 5) for FBref. Respect robots.txt. Add randomized jitter (0.1–0.5s) between requests.
+
+Cache every FBref/Sorare response to disk for cache_ttl seconds.
+
+10.3 Storage
+
+SQLite for time-series snapshots: tables players, player_stats, player_prices, predictions.
+
+CSV export option for ad-hoc analysis.
+
+Model artifacts stored under models/ with semantic versioning.
+
+10.4 Logging & Monitoring
+
+Verbose (info/debug) logs with timestamps. Errors written to error.log.
+
+Progress bars for long ops (tqdm).
+
+On exceptions: log, continue with next player; fail only on critical I/O.
+
+11. Security & Privacy
+
+No user PII stored. Keep API keys (if any) in environment variables.
+
+Respect scraping policies. Do not bypass paywalls.
+
+Rate-limit and identify user-agent.
+
+12. Reproducibility & Retraining
+
+Save training data snapshots (feature matrix & targets) weekly.
+
+--retrain option: retrain models using saved snapshots, with cross-validation and automated metric reports (RMSE, MAE).
+
+Model version metadata stored as JSON (date, training_rows, RMSE, features used).
+
+13. Developer UX & CLI Examples
+
+Find undervalued contenders (all positions):
+
+sorare-scout --competition contender --type undervalued --limit 300 --csv out/contender_undervalued.csv
+
+
+Top best players in Champion leagues, only midfielders:
+
+sorare-scout --competition champion --type best --position MID --limit 200
+
+
+Retrain models:
+
+sorare-scout --retrain
+
+14. Output Metrics Explained (for end-users & AIs)
+
+predicted_PS: model estimate of player PS (0–100), given input features.
+
+L15_PS: Sorare-provided average over last 15 matches.
+
+underperf_abs: predicted_PS - L15_PS (positive = currently underperforming relative to expected).
+
+value_index: underperf_abs / price_eth (higher = more predicted points per ETH).
+
+reliance_DS_pct: how much of the predicted PS comes from decisive events vs all-around (higher = more volatile).
+
+consistency_std: stddev of last 15 scores; lower = steadier.
+
+15. Implementation Phases & Checklist
+
+Phase 0 — Setup
+
+Repo + virtualenv + base CLI skeleton.
+
+Config & logging.
+
+Phase 1 — Data ingestion
+
+Sorare GraphQL module + caching.
+
+FBref scraper module + caching + mapping by (name, team).
+
+Phase 2 — Feature engineering
+
+Create players_df schema & ETL functions.
+
+Phase 3 — Modeling
+
+Train initial per-position LightGBM models against L15_PS.
+
+Implement dual-model decomposition (DS/AAS).
+
+Phase 4 — Scouting logic
+
+Implement undervalued & best ranking pipelines.
+
+CLI output & CSV export.
+
+Phase 5 — Tests & evaluation
+
+Unit/integration tests; evaluate on historical weeks.
+
+Phase 6 — Polish
+
+SHAP explainability module, --retrain flag, scheduling & docs.
+
+16. Useful Implementation Notes (quick tips)
+
+Use Sorare slug + team + position as canonical keys.
+
+Name-matching FBref: use normalized strings (lowercase, diacritics removed). Keep manual overrides for ambiguous players.
+
+When data is missing (FBref absent), still score via Sorare-only features but flag missing_fbref=true.
+
+Keep all thresholds configurable (min_minutes, min_matches, weightings, cache TTLs).
+
+17. Next Actions I can do for you (pick one)
+
+Generate the Python skeleton (CLI + GraphQL fetch + FBref scraper + players_df output).
+
+Produce the exact feature-to-Sorare/FBref mapping table (CSV/JSON) ready for code.
+
+Create an example training notebook that trains PS_full_model on stored snapshots and exports model artifacts.
